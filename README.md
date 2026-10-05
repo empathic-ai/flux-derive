@@ -1,5 +1,19 @@
 # Flux derive macros
 
+## Schema identities
+
+`#[derive(flux::schema::Schema)]` uses the short Rust type name as its default
+discovery label. `#[schema(database)]` is enough for basic name-based tracking;
+no repeated `name` attribute is required. Prefer `#[schema(database, id = "UUID")]`
+for durable identity. When pinning an already-published type, reuse its catalog
+UUID rather than assigning a new one.
+
+A type rename without an explicit ID requires `rename_from = "OldType"`.
+With the published UUID pinned, a renamed type resolves to the same subject and
+authoring records its new label as an alias without replacing history or tables.
+Module moves alone do not change the default label. Duplicate discovery labels
+fail closed. The explicit `name` override remains available for compatibility.
+
 ## Service declarations
 
 `#[service]` generates a typed local client and a handler registration bundle from

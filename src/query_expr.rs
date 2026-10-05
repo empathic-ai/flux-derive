@@ -17,17 +17,6 @@ enum Comparison {
 }
 
 impl Comparison {
-    fn sql(self) -> &'static str {
-        match self {
-            Self::Eq => "=",
-            Self::Ne => "!=",
-            Self::Lt => "<",
-            Self::Le => "<=",
-            Self::Gt => ">",
-            Self::Ge => ">=",
-        }
-    }
-
     fn rust_tokens(self, field: &Ident, value: &Ident) -> TokenStream {
         match self {
             Self::Eq => quote!(record.#field == #value),
@@ -158,7 +147,7 @@ impl BevyQueryExprInput {
 
         quote!({
             #flux::prelude::QueryExpr::<#record, #cardinality, (), _, #filter>::new(
-                ::std::string::String::new(),
+                None,
                 (),
                 #predicate,
                 None,
@@ -227,10 +216,10 @@ impl QueryExprInput {
             .conditions
             .iter()
             .enumerate()
-            .map(|(index, condition)| {
+            .map(|(index, _condition)| {
                 let binding = format_ident!("__flux_query_value_{index}");
-                let field = &condition.field;
-                quote!(#field: #binding.clone())
+                let parameter = format!("__flux_param_{index}");
+                quote!(__flux_query_variables.insert(#parameter.into(), &#binding);)
             });
 
         let predicates = self
@@ -248,24 +237,18 @@ impl QueryExprInput {
             quote!(move |record: &#record| #(#predicates)&&*)
         };
 
-        let mut suffix = String::new();
-        if !self.conditions.is_empty() {
-            suffix.push_str(" WHERE ");
-            for (index, condition) in self.conditions.iter().enumerate() {
-                if index > 0 {
-                    suffix.push_str(" AND ");
-                }
-                suffix.push_str(&condition.field.to_string());
-                suffix.push(' ');
-                suffix.push_str(condition.comparison.sql());
-                suffix.push_str(" $");
-                suffix.push_str(&condition.field.to_string());
-            }
-        }
-        if let Some(limit) = &self.limit {
-            suffix.push_str(" LIMIT ");
-            suffix.push_str(&limit.to_string());
-        }
+        let conditions = self.conditions.iter().enumerate().map(|(index, condition)| {
+            let field = condition.field.to_string().trim_start_matches("r#").to_string();
+            let parameter = format!("__flux_param_{index}");
+            let comparison = format_ident!("{}", match condition.comparison {
+                Comparison::Eq => "Eq", Comparison::Ne => "Ne", Comparison::Lt => "Lt",
+                Comparison::Le => "Le", Comparison::Gt => "Gt", Comparison::Ge => "Ge",
+            });
+            quote!(#flux::prelude::QueryCondition {
+                field: #field.into(), parameter: #parameter.into(),
+                comparison: #flux::prelude::QueryComparison::#comparison,
+            })
+        });
 
         let limit = self
             .limit
@@ -275,15 +258,10 @@ impl QueryExprInput {
 
         quote!({
             #(#declarations)*
-            let __flux_query_statement = ::std::format!(
-                "SELECT * FROM {}{}",
-                #flux::prelude::record_table::<#record>(),
-                #suffix,
-            );
-            let __flux_query_variables =
-                #flux::surrealdb_client::types::vars! { #(#variable_entries),* };
+            let mut __flux_query_variables = #flux::prelude::QueryBindings::default();
+            #(#variable_entries)*
             #flux::prelude::QueryExpr::<#record, #cardinality, _, _>::new(
-                __flux_query_statement,
+                Some(#flux::prelude::QueryPlan { conditions: vec![#(#conditions),*], limit: #limit }),
                 __flux_query_variables,
                 #predicate,
                 #limit,
@@ -327,9 +305,20 @@ mod tests {
         let expanded = query.expand(&quote!(::flux), true).to_string();
 
         assert!(expanded.contains("QueryExpr"));
-        assert!(expanded.contains("record_table"));
-        assert!(expanded.contains("code : __flux_query_value_0 . clone"));
-        assert!(expanded.contains("LIMIT 1"));
+        assert!(expanded.contains("QueryPlan"));
+        assert!(expanded.contains("__flux_param_0"));
+        assert!(!expanded.contains("surrealdb"));
+        assert!(!expanded.contains("SELECT"));
+    }
+
+    #[test]
+    fn repeated_fields_have_independent_portable_parameters() {
+        let query: QueryExprInput = syn::parse_str("Counter WHERE count >= lower AND count <= upper").unwrap();
+        let expanded = query.expand(&quote!(::flux), false).to_string();
+        assert!(expanded.contains("__flux_param_0"));
+        assert!(expanded.contains("__flux_param_1"));
+        assert!(!expanded.contains("surrealdb"));
+        assert!(!expanded.contains("SELECT"));
     }
 
     #[test]
@@ -339,7 +328,8 @@ mod tests {
         let expanded = query.expand(&quote!(::flux), false).to_string();
 
         assert!(expanded.contains("QueryExpr"));
-        assert!(expanded.contains("String :: new"));
+        assert!(expanded.contains("None"));
+        assert!(!expanded.contains("QueryPlan"));
         assert!(expanded.contains("record . code == code"));
     }
 

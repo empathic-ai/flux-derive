@@ -35,6 +35,13 @@ mod binding;
 mod query;
 mod query_expr;
 mod service;
+mod schema;
+
+#[proc_macro_derive(Schema, attributes(schema))]
+pub fn schema(input: TokenStream) -> TokenStream {
+    let declaration = syn::parse_macro_input!(input as syn::DeriveInput);
+    schema::expand(declaration).unwrap_or_else(syn::Error::into_compile_error).into()
+}
 
 #[proc_macro_attribute]
 pub fn service(attributes: TokenStream, input: TokenStream) -> TokenStream {

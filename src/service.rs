@@ -66,22 +66,39 @@ pub fn expand(service: ItemTrait) -> syn::Result<TokenStream> {
         };
         let system = method.attrs.iter().any(|attr| attr.path().is_ident("system"));
         let mut wire = None;
+        let mut contracts = None;
         for attr in &method.attrs {
             if attr.path().is_ident("wire") {
                 if wire.is_some() { return Err(reject(attr.span(), "Duplicate wire attribute")); }
                 let operation: syn::LitStr = attr.parse_args()?;
                 if operation.value().is_empty() { return Err(reject(attr.span(), "Wire operation ID cannot be empty")); }
                 wire = Some(operation);
+            } else if attr.path().is_ident("contracts") {
+                if contracts.is_some() { return Err(reject(attr.span(), "Duplicate contracts attribute")); }
+                contracts = Some(attr.parse_args::<syn::Path>()?);
             } else if !attr.path().is_ident("system") && !attr.path().is_ident("doc") {
                 return Err(reject(attr.span(), "Unsupported service method attribute"));
             }
         }
         let method_name = &signature.ident;
+        if contracts.is_some() && wire.is_none() { return Err(reject(signature.span(), "contracts requires a wire operation")); }
         if let Some(operation) = wire {
             associations.push(quote! {
                 impl #path::WireRequest for #request { const OPERATION: &'static str = #operation; }
             });
-            wire_registrations.push(quote! {
+            if let Some(contracts) = contracts {
+                wire_registrations.push(quote! {
+                    app.init_resource::<#path::WireServiceRegistry>();
+                    app.world_mut().resource_mut::<#path::WireServiceRegistry>()
+                        .expose_versioned::<#request>(#contracts()).expect("Invalid published service contracts");
+                });
+                remote_methods.push(quote! {
+                    #visibility fn #method_name(&self, request: #request) -> #path::TaskResult<#response, #path::CallError<#error>> {
+                        self.endpoint.call_versioned(request, #contracts())
+                    }
+                });
+            } else {
+                wire_registrations.push(quote! {
                 app.init_resource::<#path::WireServiceRegistry>();
                 app.world_mut().resource_mut::<#path::WireServiceRegistry>().expose::<#request>();
             });
@@ -90,6 +107,7 @@ pub fn expand(service: ItemTrait) -> syn::Result<TokenStream> {
                     self.endpoint.call(request)
                 }
             });
+            }
         }
         let handler_type = format_ident!("Handler{}", index);
         let marker = format_ident!("Marker{}", index);
