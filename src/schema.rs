@@ -25,6 +25,7 @@ fn expand_with_path(input: DeriveInput, path: TokenStream) -> syn::Result<TokenS
     let mut type_rename = None;
     let mut enum_tag = None;
     let mut container_default = false;
+    let mut rename_all = None;
     for attr in &input.attrs {
         if attr.path().is_ident("schema") {
             attr.parse_nested_meta(|meta| {
@@ -44,6 +45,12 @@ fn expand_with_path(input: DeriveInput, path: TokenStream) -> syn::Result<TokenS
                 if meta.path.is_ident("deny_unknown_fields") { Ok(()) }
                 else if meta.path.is_ident("default") && !meta.input.peek(syn::Token![=]) { container_default = true; Ok(()) }
                 else if meta.path.is_ident("tag") { enum_tag = Some(meta.value()?.parse::<LitStr>()?); Ok(()) }
+                else if meta.path.is_ident("rename_all") {
+                    if !meta.input.peek(syn::Token![=]) { return Err(meta.error("Use one rename_all rule for both directions")); }
+                    let rule = meta.value()?.parse::<LitStr>()?;
+                    rename_all = Some(RenameRule::parse(&rule.value()).ok_or_else(|| syn::Error::new(rule.span(), "Unknown rename_all rule"))?);
+                    Ok(())
+                }
                 else { Err(meta.error("This container Serde option needs an explicit schema adapter")) }
             })?;
         }
@@ -65,7 +72,8 @@ fn expand_with_path(input: DeriveInput, path: TokenStream) -> syn::Result<TokenS
             let mut variant_names = std::collections::BTreeSet::new();
             for variant in &data.variants {
                 if !matches!(variant.fields, Fields::Unit) { return Err(reject("Schema enum payloads require an explicit adapter")); }
-                let mut name = LitStr::new(&variant.ident.to_string(), variant.ident.span());
+                let unraw = variant.ident.to_string().trim_start_matches("r#").to_owned();
+                let mut name = LitStr::new(&rename_all.map_or(unraw.clone(), |rule| rule.apply_to_variant(&unraw)), variant.ident.span());
                 for attr in &variant.attrs {
                     if attr.path().is_ident("serde") {
                         attr.parse_nested_meta(|meta| {
@@ -98,7 +106,8 @@ fn expand_with_path(input: DeriveInput, path: TokenStream) -> syn::Result<TokenS
     for field in fields.into_iter().flat_map(|fields| &fields.named) {
         let name = field.ident.as_ref().unwrap();
         let ty = &field.ty;
-        let mut serialized = LitStr::new(&name.to_string().trim_start_matches("r#"), name.span());
+        let unraw = name.to_string().trim_start_matches("r#").to_owned();
+        let mut serialized = LitStr::new(&rename_all.map_or(unraw.clone(), |rule| rule.apply_to_field(&unraw)), name.span());
         let mut rename_from = None;
         let mut field_uuid = None;
         let mut defaulted = false;
@@ -162,6 +171,72 @@ fn expand_with_path(input: DeriveInput, path: TokenStream) -> syn::Result<TokenS
     })
 }
 
+/// Serde's `rename_all` rules, applied exactly as serde applies them, so
+/// schema names always match the serialized names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RenameRule { Lower, Upper, Pascal, Camel, Snake, ScreamingSnake, Kebab, ScreamingKebab }
+
+impl RenameRule {
+    fn parse(rule: &str) -> Option<Self> {
+        Some(match rule {
+            "lowercase" => Self::Lower,
+            "UPPERCASE" => Self::Upper,
+            "PascalCase" => Self::Pascal,
+            "camelCase" => Self::Camel,
+            "snake_case" => Self::Snake,
+            "SCREAMING_SNAKE_CASE" => Self::ScreamingSnake,
+            "kebab-case" => Self::Kebab,
+            "SCREAMING-KEBAB-CASE" => Self::ScreamingKebab,
+            _ => return None,
+        })
+    }
+
+    /// Variants are written in PascalCase.
+    fn apply_to_variant(self, variant: &str) -> String {
+        match self {
+            Self::Pascal => variant.to_owned(),
+            Self::Lower => variant.to_ascii_lowercase(),
+            Self::Upper => variant.to_ascii_uppercase(),
+            Self::Camel => variant[..1].to_ascii_lowercase() + &variant[1..],
+            Self::Snake => {
+                let mut snake = String::new();
+                for (index, ch) in variant.char_indices() {
+                    if index > 0 && ch.is_uppercase() { snake.push('_'); }
+                    snake.push(ch.to_ascii_lowercase());
+                }
+                snake
+            }
+            Self::ScreamingSnake => Self::Snake.apply_to_variant(variant).to_ascii_uppercase(),
+            Self::Kebab => Self::Snake.apply_to_variant(variant).replace('_', "-"),
+            Self::ScreamingKebab => Self::ScreamingSnake.apply_to_variant(variant).replace('_', "-"),
+        }
+    }
+
+    /// Fields are written in snake_case.
+    fn apply_to_field(self, field: &str) -> String {
+        match self {
+            Self::Lower | Self::Snake => field.to_owned(),
+            Self::Upper | Self::ScreamingSnake => field.to_ascii_uppercase(),
+            Self::Pascal => {
+                let mut pascal = String::new();
+                let mut capitalize = true;
+                for ch in field.chars() {
+                    if ch == '_' { capitalize = true; }
+                    else if capitalize { pascal.push(ch.to_ascii_uppercase()); capitalize = false; }
+                    else { pascal.push(ch); }
+                }
+                pascal
+            }
+            Self::Camel => {
+                let pascal = Self::Pascal.apply_to_field(field);
+                pascal[..1].to_ascii_lowercase() + &pascal[1..]
+            }
+            Self::Kebab => field.replace('_', "-"),
+            Self::ScreamingKebab => Self::ScreamingSnake.apply_to_field(field).replace('_', "-"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +281,25 @@ mod tests {
         for expected in ["rust_type", "rename_from", "subject", "uuid", "SchemaValueType"] {
             assert!(output.contains(expected), "Missing {expected}");
         }
+    }
+
+    #[test]
+    fn rename_all_matches_serde_and_explicit_renames_win() {
+        let input = syn::parse_quote! {
+            #[serde(rename_all = "camelCase")]
+            struct Vote { created_at: String, #[serde(rename = "kind")] r#type: String, voter: String }
+        };
+        let output = expand_with_path(input, quote!(::flux::schema)).unwrap().to_string();
+        for expected in ["\"createdAt\"", "\"kind\"", "\"voter\""] { assert!(output.contains(expected), "Missing {expected}"); }
+        assert!(!output.contains("\"created_at\""));
+        for (rule, field, variant) in [("lowercase", "created_at", "readyforvote"), ("UPPERCASE", "CREATED_AT", "READYFORVOTE"),
+            ("PascalCase", "CreatedAt", "ReadyForVote"), ("camelCase", "createdAt", "readyForVote"), ("snake_case", "created_at", "ready_for_vote"),
+            ("SCREAMING_SNAKE_CASE", "CREATED_AT", "READY_FOR_VOTE"), ("kebab-case", "created-at", "ready-for-vote"),
+            ("SCREAMING-KEBAB-CASE", "CREATED-AT", "READY-FOR-VOTE")] {
+            let rule = RenameRule::parse(rule).unwrap();
+            assert_eq!((rule.apply_to_field("created_at").as_str(), rule.apply_to_variant("ReadyForVote").as_str()), (field, variant));
+        }
+        let unknown: DeriveInput = syn::parse_quote! { #[serde(rename_all = "Title Case")] struct A { b: String } };
+        assert!(expand_with_path(unknown, quote!(::flux::schema)).is_err());
     }
 }
